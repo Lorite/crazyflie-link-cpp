@@ -152,6 +152,27 @@ Crazyradio::Ack Crazyradio::sendPacket(
     // if (status == LIBUSB_ERROR_TIMEOUT) {
     //     return;
     // }
+    // LIBUSB_ERROR_PIPE is an endpoint STALL, not a dead radio, and the
+    // canonical libusb recovery is to clear the halt and retry. Without this it
+    // propagated as an exception, CrazyradioThread stored it and EXITED, and the
+    // next Connection::send() rethrew it inside a ROS callback - which aborted
+    // crazyflie_server. Measured on 2026-08-18: two stalls in a 185 s flight,
+    // each costing ~2.6 s in which the drone had NO control link at all while
+    // the process respawned (lorite fork, #100).
+    //
+    // Retry exactly ONCE. A stall that survives a clear_halt is a real fault and
+    // must still surface, so the existing failure path is preserved rather than
+    // hidden behind an unbounded retry.
+    if (status == LIBUSB_ERROR_PIPE) {
+        libusb_clear_halt(dev_handle_, (0x01 | LIBUSB_ENDPOINT_OUT));
+        status = libusb_bulk_transfer(
+            dev_handle_,
+            /* endpoint*/ (0x01 | LIBUSB_ENDPOINT_OUT),
+            (uint8_t*)data,
+            length,
+            &transferred,
+            /*timeout*/ 100);
+    }
     if (status != LIBUSB_SUCCESS) {
         throw std::runtime_error("sendPacket: " + std::string(libusb_error_name(status)));
     }
@@ -171,6 +192,22 @@ Crazyradio::Ack Crazyradio::sendPacket(
         /*timeout*/ 10);
     if (status == LIBUSB_ERROR_TIMEOUT) {
         return ack;
+    }
+    // The IN endpoint is the one that actually stalled on 2026-08-18: the crash
+    // logged a BARE "LIBUSB_ERROR_PIPE", which is this throw rather than the
+    // prefixed one above. Same one-shot clear-and-retry.
+    if (status == LIBUSB_ERROR_PIPE) {
+        libusb_clear_halt(dev_handle_, (0x81 | LIBUSB_ENDPOINT_IN));
+        status = libusb_bulk_transfer(
+            dev_handle_,
+            /* endpoint*/ (0x81 | LIBUSB_ENDPOINT_IN),
+            ack.data_.data(),
+            ack.data_.size(),
+            &transferred,
+            /*timeout*/ 10);
+        if (status == LIBUSB_ERROR_TIMEOUT) {
+            return ack;
+        }
     }
     if (status != LIBUSB_SUCCESS) {
         throw std::runtime_error(libusb_error_name(status));
